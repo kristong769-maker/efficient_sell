@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 $appRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 $startPath = Join-Path $appRoot "start.bat"
 $nativePath = Join-Path $appRoot "native-ui.py"
-$iconPath = Join-Path $appRoot "assets\efficent_sell_es_transparent.ico"
+$iconPath = Join-Path $appRoot "assets\es-moon.ico"
 
 if (-not (Test-Path -LiteralPath $startPath -PathType Leaf)) {
     throw "找不到程序启动文件：$startPath"
@@ -31,8 +31,24 @@ if (-not (Test-Path -LiteralPath $desktopPath -PathType Container)) {
     New-Item -ItemType Directory -Path $desktopPath -Force | Out-Null
 }
 
-$shortcutPath = Join-Path $desktopPath "efficent_sell.lnk"
+function Test-AppShortcut($link) {
+    return ($link.TargetPath -eq $startPath -or
+        ([IO.Path]::GetFileName($link.TargetPath) -in @("pythonw.exe", "python.exe") -and
+         $link.Arguments.Trim('"') -eq $nativePath))
+}
+
+$shortcutPath = Join-Path $desktopPath "EasySell.lnk"
+$legacyPath = Join-Path $desktopPath "efficent_sell.lnk"
 $shell = New-Object -ComObject WScript.Shell
+if (Test-Path -LiteralPath $shortcutPath) {
+    if (-not (Test-AppShortcut ($shell.CreateShortcut($shortcutPath)))) {
+        throw "EasySell.lnk already points to another application: $shortcutPath"
+    }
+} elseif ((Test-Path -LiteralPath $legacyPath -PathType Leaf) -and
+          (Test-AppShortcut ($shell.CreateShortcut($legacyPath)))) {
+    Rename-Item -LiteralPath $legacyPath -NewName "EasySell.lnk"
+}
+
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $pythonw = Get-Command -Name pythonw.exe -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1
@@ -49,7 +65,7 @@ if ($pythonw -and (Test-Path -LiteralPath $nativePath -PathType Leaf) -and
 }
 $shortcut.WorkingDirectory = $appRoot
 $shortcut.IconLocation = "$iconPath,0"
-$shortcut.Description = "Steam 库存一键出售"
+$shortcut.Description = "EasySell"
 $shortcut.Save()
 
 if (-not $Silent) {

@@ -6,6 +6,8 @@ const elements = Object.fromEntries(
     "category", "itemName", "matchMode", "categoryHint", "scanButton", "lowestButton",
     "highestButton", "previewPanel", "liveInventory", "matchCount", "contextCount",
     "assetCount", "warningBox", "itemGroups", "quantity", "allButton", "price",
+    "marketReference", "referenceName", "referenceLowest", "referenceHighest",
+    "referenceTime", "refreshReference", "referenceHint",
     "priceMode", "currencyCode", "quote", "confirmCheck", "sellButton", "progressPanel",
     "progressText", "progressNumbers", "progressBar", "resultSummary", "resultList", "toast",
     "quoteExpiry", "rescanButton", "resultFilter", "copyResultsButton", "scanStatus", "scanStatusText",
@@ -66,6 +68,9 @@ let steamClientMode = false;
 let steamAccount = null;
 let lastScanPayload = null;
 let automaticPriceMode = null;
+let referenceIndex = null;
+let referenceTimer;
+let referenceRequest;
 let renderedResults = [];
 let lastJob = null;
 
@@ -135,6 +140,7 @@ async function updateStatus() {
     const account = status.account || null;
     if (steamAccount && steamAccount !== account) {
       currentPreview = null;
+      clearReference();
       delistSnapshot = null;
       show(elements.previewPanel, false);
       show(elements.delistPanel, false);
@@ -225,11 +231,63 @@ function setPriceModeOptions(marketPriceMode) {
   if (marketPriceMode) elements.price.value = "";
 }
 
+function clearReference() {
+  window.clearTimeout(referenceTimer);
+  referenceRequest?.abort();
+  referenceRequest = null;
+  referenceIndex = null;
+  show(elements.marketReference, false);
+  show(elements.referenceHint, false);
+}
+
+function selectReference(index, refresh = false) {
+  const preview = currentPreview;
+  if (!preview || automaticPriceMode || quoteExpired() || !preview.groups[index]) return;
+  if (!refresh && referenceIndex === index) return;
+  const rows = elements.itemGroups.children;
+  rows[referenceIndex]?.setAttribute("aria-pressed", "false");
+  clearReference();
+  referenceIndex = index;
+  rows[index].setAttribute("aria-pressed", "true");
+  const name = preview.groups[index].name;
+  elements.referenceName.textContent = `${index + 1}. ${name}`;
+  elements.referenceName.title = name;
+  elements.referenceLowest.textContent = "—";
+  elements.referenceHighest.textContent = "—";
+  elements.referenceTime.textContent = "正在读取行情…";
+  elements.refreshReference.disabled = true;
+  show(elements.marketReference);
+  show(elements.referenceHint, preview.groups.length > 1);
+  const request = new AbortController();
+  referenceRequest = request;
+  referenceTimer = window.setTimeout(async () => {
+    const result = await api("/api/market/reference", {
+      method: "POST",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(20_000)]),
+      body: JSON.stringify({ previewId: preview.previewId, groupIndex: index, refresh })
+    }).catch((error) => ({ error: error.status ? error.message : "行情连接失败，请重试" }));
+    if (request.signal.aborted || preview !== currentPreview || quoteExpired()) return;
+    elements.referenceLowest.textContent = result?.lowest || "读取失败";
+    elements.referenceHighest.textContent = result?.highest || "读取失败";
+    elements.referenceTime.textContent = result.lowest || result.highest
+      ? new Date(result.asOf).toLocaleTimeString("zh-CN", { hour12: false }) + " 更新"
+      : result.error || "行情暂不可用";
+    if (result?.currency) elements.currencyCode.textContent = `(${result.currency.code})`;
+    elements.refreshReference.disabled = false;
+  }, refresh ? 0 : 180);
+}
+
 function renderGroups(groups, marketPriceMode) {
+  clearReference();
   elements.itemGroups.replaceChildren();
-  for (const group of groups) {
-    const row = document.createElement("div");
+  for (const [index, group] of groups.entries()) {
+    const row = document.createElement(marketPriceMode ? "div" : "button");
     row.className = "item-row";
+    if (!marketPriceMode) {
+      row.type = "button";
+      row.setAttribute("aria-pressed", "false");
+      row.addEventListener("click", () => selectReference(index));
+    }
     const image = group.iconUrl
       ? Object.assign(document.createElement("img"), { src: group.iconUrl, alt: "" })
       : Object.assign(document.createElement("div"), { className: "item-placeholder" });
@@ -255,6 +313,7 @@ function renderGroups(groups, marketPriceMode) {
     elements.itemGroups.append(row);
   }
   elements.itemGroups.scrollTop = 0;
+  if (!marketPriceMode && groups.length) selectReference(0);
 }
 
 function renderPreview(preview, refreshed = false) {
@@ -349,12 +408,14 @@ function quoteExpired() {
 function refreshExpiry() {
   const label = elements.quoteExpiry;
   if (!currentPreview || previewDeadline === null) {
+    if (!currentPreview && referenceIndex !== null) clearReference();
     label.textContent = "";
     return;
   }
   const remaining = Math.max(0, Math.ceil((previewDeadline - performance.now()) / 1000));
   label.classList.toggle("expiring", remaining <= 10);
   if (!remaining) {
+    if (referenceIndex !== null) clearReference();
     if (label.textContent !== "报价已过期，请重新扫描") {
       label.textContent = "报价已过期，请重新扫描";
       invalidateConfirmation();
@@ -840,6 +901,7 @@ elements.logoutButton.addEventListener("click", async () => {
 
 elements.category.addEventListener("change", () => updateCategoryControls(true));
 elements.scanButton.addEventListener("click", () => scan());
+elements.refreshReference.addEventListener("click", () => selectReference(referenceIndex, true));
 elements.lowestButton.addEventListener("click", () => scan("lowest"));
 elements.highestButton.addEventListener("click", () => scan("highest_buy"));
 elements.openDelist.addEventListener("click", loadDelistListings);

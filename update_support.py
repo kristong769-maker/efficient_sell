@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GitHub Release update helpers for Steam Quick Sell."""
+"""GitHub Release update helpers for EasySell."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ GITHUB_REPOSITORY = "efficient_sell"
 LATEST_RELEASE_API = (
     f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/releases/latest"
 )
-USER_AGENT = "efficent_sell-updater"
+USER_AGENT = "EasySell-updater"
 MAX_RELEASE_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 256 * 1024
 MAX_UPDATE_BYTES = 150 * 1024 * 1024
@@ -125,7 +125,7 @@ def select_release_update(release, current_version):
     html_url = str(release.get("html_url") or "").strip()
     assets = release.get("assets") if isinstance(release.get("assets"), list) else []
 
-    expected_name = f"efficent_sell-v{version}.zip".lower()
+    expected_names = (f"easysell-v{version}.zip", f"efficent_sell-v{version}.zip")
     zip_assets = [
         asset
         for asset in assets
@@ -135,6 +135,7 @@ def select_release_update(release, current_version):
     zip_asset = next(
         (
             asset
+            for expected_name in expected_names
             for asset in zip_assets
             if str(asset.get("name") or "").lower() == expected_name
         ),

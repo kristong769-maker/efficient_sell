@@ -1,16 +1,18 @@
 "use strict";
 
 const { itemMatches } = require("./steam-utils");
+const UNSUPPORTED_QUERY = /HTTP (?:400|404|405|501)\b/;
 
-function listingEntry(description, listingId, appId, amount) {
+function listingEntry(description, listingId, asset) {
   const name = description?.name || description?.market_name || description?.market_hash_name;
-  const units = Number(amount);
+  const units = Number(asset?.amount);
   if (typeof listingId !== "string" || !/^\d+$/.test(listingId)
     || !Number.isSafeInteger(units) || units < 1 || !name) {
     throw new Error("Steam 挂单缺少编号、商品名称或数量，请刷新挂单后重试");
   }
   return {
-    listingId, amount: units, appId: String(appId ?? ""), name: String(name),
+    listingId, amount: units, appId: String(asset.appid ?? ""), name: String(name),
+    contextId: asset.contextid, assetId: asset.id ?? asset.assetid,
     market_name: description.market_name, market_hash_name: description.market_hash_name
   };
 }
@@ -25,7 +27,7 @@ function parseModernListings(payload, start = 0) {
   }
   return {
     listings: rows.map(({ listing, description }) => listingEntry(
-      description, listing?.listingid, listing?.asset?.appid, listing?.asset?.amount
+      description, listing?.listingid, listing?.asset
     )),
     total,
     more: data.bMore ?? start + rows.length < total
@@ -47,7 +49,7 @@ function parseLegacyListings(payload, start) {
       const asset = listing.asset;
       const description = listing.description || payload.assets?.[asset?.appid]?.[asset?.contextid]?.[asset?.id]
         || asset;
-      const entry = listingEntry(description, listing.listingid, asset?.appid, asset?.amount);
+      const entry = listingEntry(description, listing.listingid, asset);
       listings.set(entry.listingId, entry);
     }
   } else {
@@ -55,10 +57,60 @@ function parseLegacyListings(payload, start) {
     const html = String(payload.results_html || "").replace(/&quot;|&#34;/g, '"').replace(/&#39;|&apos;/g, "'");
     for (const [, id, appId, contextId, assetId] of html.matchAll(actions)) {
       const asset = payload.assets?.[appId]?.[contextId]?.[assetId];
-      listings.set(id, listingEntry(asset, id, appId, asset?.amount));
+      listings.set(id, listingEntry(asset, id, { appid: appId, contextid: contextId, id: assetId, amount: asset?.amount }));
     }
   }
   return { listings: [...listings.values()], total, more: start + listings.size < total };
+}
+
+async function fetchOwnMarketListings(getText, { preferredProtocol, timeoutMs = 75_000, maxPages = Infinity } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let protocol = preferredProtocol || "modern";
+  let expectedTotal;
+  const listings = new Map();
+  for (let page = 0; page < maxPages; page += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("读取在售挂单超时，请刷新重试");
+    const start = listings.size;
+    let next;
+    if (protocol === "modern") {
+      const url = new URL("https://steamcommunity.com/market/actions");
+      url.searchParams.set("q", "QueryMyListings");
+      url.searchParams.set("qp", JSON.stringify([start, 50, {
+        bGetAllData: true, category: "active"
+      }]));
+      try {
+        next = parseModernListings(JSON.parse(await getText(url.href, {
+          timeoutMs: Math.min(7000, remaining),
+          headers: { "x-valve-request-type": "queryAction" }
+        })), start);
+      } catch (error) {
+        if (start || preferredProtocol || !UNSUPPORTED_QUERY.test(error.message)) throw error;
+        protocol = "legacy";
+      }
+    }
+    if (protocol === "legacy") {
+      if (Date.now() >= deadline) throw new Error("读取在售挂单超时，请刷新重试");
+      const url = new URL("https://steamcommunity.com/market/mylistings");
+      url.search = new URLSearchParams({ start: String(start), count: "100" });
+      next = parseLegacyListings(JSON.parse(await getText(url.href, {
+        timeoutMs: Math.max(1, Math.min(7000, deadline - Date.now()))
+      })), start);
+    }
+    if (Date.now() >= deadline) throw new Error("读取在售挂单超时，请刷新重试");
+    expectedTotal ??= next.total;
+    if (expectedTotal !== next.total
+      || new Set(next.listings.map((listing) => listing.listingId)).size !== next.listings.length
+      || next.listings.some((listing) => listings.has(listing.listingId))) {
+      throw new Error("读取期间挂单发生变化，请刷新后重试");
+    }
+    for (const listing of next.listings) listings.set(listing.listingId, listing);
+    if (!next.more && listings.size === expectedTotal) return { protocol, listings: [...listings.values()] };
+    if (!next.listings.length || !next.more || listings.size >= expectedTotal) {
+      throw new Error("未读取到完整的在售挂单，请刷新后重试");
+    }
+  }
+  throw new Error("当前市场挂单数量过多，无法完成安全扫描");
 }
 
 function planDelist(listings, { scope, query, quantity }) {
@@ -104,4 +156,4 @@ function planDelist(listings, { scope, query, quantity }) {
   throw new Error("Steam 按整条挂单下架，无法凑齐指定件数；请调整数量");
 }
 
-module.exports = { parseModernListings, parseLegacyListings, planDelist };
+module.exports = { fetchOwnMarketListings, parseModernListings, parseLegacyListings, planDelist };

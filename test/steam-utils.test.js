@@ -16,6 +16,7 @@ const {
   isMarketKey,
   isWeaponCase,
   marketAssetKey,
+  marketBookFromListingHtml,
   marketListingKey,
   marketListingUrl,
   normalizeInventoryCategory,
@@ -23,6 +24,7 @@ const {
   parseDisplayPrice,
   parseEmbeddedJson,
   parseFormattedMarketPrice,
+  parseWalletInfo,
   prepareSale
 } = require("../src/steam-utils");
 
@@ -258,6 +260,34 @@ test("提取 Steam 页面中的嵌入 JSON", () => {
     wallet_currency: 23,
     nested: { x: "}" }
   });
+});
+
+test("新版市场首页缺少钱包配置时，库存页可提供币种和费率，不缓存余额", () => {
+  assert.equal(parseWalletInfo('<div data-config="currency"></div>'), null);
+  const config = { ...wallet, wallet_currency: "18", wallet_country: "UA", wallet_balance: "123" };
+  const html = "var g_rgWalletInfo = " + JSON.stringify(config) + "; var g_rgAppContextData = {};";
+  const result = parseWalletInfo(html);
+  assert.equal(currencyMetadata(result).code, "UAH");
+  assert.equal(result.wallet_country, "UA");
+  assert.equal(result.wallet_fee_percent, 0.05);
+  assert.equal(result.wallet_fee, 1);
+  assert.equal("wallet_balance" in result, false);
+  assert.equal(parseWalletInfo('g_rgWalletInfo = {"wallet_currency":999,"wallet_fee":1};'), null);
+  assert.equal(parseWalletInfo('g_rgWalletInfo = {"wallet_currency":18};'), null);
+});
+
+test("订单簿同时读取底价与最高求购价，检查币种和空档位", () => {
+  const currency = currencyMetadata({ wallet_currency: 18 });
+  const book = { amtMaxBuyOrder: 400, amtMinSellOrder: 425, eCurrency: 18,
+    cBuyOrders: 33, cSellOrders: 27, rgCompactBuyOrders: [400, 7] };
+  const html = JSON.stringify(JSON.stringify({ state: { data: book } }));
+  assert.deepEqual(marketBookFromListingHtml(html, currency), { lowest: 425, highest: 400 });
+  assert.equal(marketBookFromListingHtml(html, currencyMetadata(wallet)), null);
+  assert.deepEqual(marketBookFromListingHtml(JSON.stringify({
+    ...book, amtMaxBuyOrder: 0, cBuyOrders: 0
+  }), currency), { lowest: 425, highest: 0 });
+  assert.equal(marketBookFromListingHtml('{"amtMaxBuyOrder":400', currency), null);
+  assert.equal(parseFormattedMarketPrice("4₴", currency), 400);
 });
 
 test("提取市场物品编号并读取最高求购档位", () => {

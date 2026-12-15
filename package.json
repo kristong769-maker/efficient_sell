@@ -1,8 +1,8 @@
 {
-  "name": "steam-quick-sell",
-  "version": "1.2.3",
+  "name": "easysell",
+  "version": "1.3.0",
   "private": true,
-  "description": "按物品名称批量预览并上架 Steam 库存物品的本地桌面工具",
+  "description": "EasySell — 本地运行的 Steam 库存与社区市场管理工具",
   "main": "src/main.js",
   "scripts": {
     "start": "node src/main.js",

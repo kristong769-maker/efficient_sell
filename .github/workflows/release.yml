@@ -49,11 +49,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = Get-ChildItem dist -Filter "efficent_sell-*.zip" | Select-Object -First 1
-          $checksum = Get-ChildItem dist -Filter "*.zip.sha256" | Select-Object -First 1
+          $zip = Get-Item -LiteralPath "dist/EasySell-${env:GITHUB_REF_NAME}.zip"
+          $checksum = Get-Item -LiteralPath ($zip.FullName + ".sha256")
           gh release create $env:GITHUB_REF_NAME `
             $zip.FullName `
             $checksum.FullName `
             --verify-tag `
-            --generate-notes `
-            --title "efficent_sell $env:GITHUB_REF_NAME"
+            --notes-from-tag `
+            --title "EasySell $env:GITHUB_REF_NAME"

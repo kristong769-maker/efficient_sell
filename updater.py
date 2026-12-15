@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Apply a verified Steam Quick Sell update after the main app exits."""
+"""Apply a verified EasySell update after the main app exits."""
 
 from __future__ import annotations
 

@@ -45,6 +45,21 @@ class UpdateSupportTests(unittest.TestCase):
         self.assertEqual(update["sha256"], checksum)
         self.assertTrue(update["checksum_url"].endswith(".zip.sha256"))
 
+    def test_prefers_easysell_package_over_legacy(self):
+        base = "https://github.com/kristong769-maker/efficient_sell/releases/download/v1.2.3/"
+        legacy = "efficent_sell-v1.2.3.zip"
+        current = "EasySell-v1.2.3.zip"
+        release = {
+            "tag_name": "v1.2.3",
+            "assets": [
+                {"name": name, "browser_download_url": base + name}
+                for name in (legacy, legacy + ".sha256", current, current + ".sha256")
+            ],
+        }
+        update = select_release_update(release, "1.2.2")
+        self.assertEqual(update["zip_name"], current)
+        self.assertEqual(update["checksum_url"], base + current + ".sha256")
+
     def test_rejects_asset_from_another_repository(self):
         release = {
             "tag_name": "v1.0.3",

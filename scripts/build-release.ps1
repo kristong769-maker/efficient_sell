@@ -22,7 +22,7 @@ if (-not $OutputDirectory) {
 }
 $distDir = [IO.Path]::GetFullPath($OutputDirectory)
 $stageDir = Join-Path $distDir ".staging-v$version"
-$zipName = "efficent_sell-v$version.zip"
+$zipName = "EasySell-v$version.zip"
 $zipPath = Join-Path $distDir $zipName
 $checksumPath = "$zipPath.sha256"
 
@@ -39,6 +39,7 @@ New-Item -ItemType Directory -Path $stageDir | Out-Null
 $runtimeDirectories = @("assets", "public", "src")
 $runtimeFiles = @(
     "native-ui.py",
+    "window_restore.py",
     "updater.py",
     "update_support.py",
     "install-shortcut.ps1",

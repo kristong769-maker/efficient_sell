@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Steam 一键出售</title>
+  <title>EasySell</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -52,9 +52,9 @@
   <main class="shell">
     <header class="topbar">
       <div class="heading-brand">
-        <div class="brand-mark" aria-hidden="true">E/S</div>
+        <div class="brand-mark" aria-hidden="true">ES</div>
         <div>
-          <h1>Steam 库存一键出售</h1>
+          <h1>EasySell</h1>
           <p class="version">本地运行</p>
         </div>
       </div>
@@ -169,7 +169,18 @@
           <div><strong id="assetCount">0</strong><span>已检查物品</span></div>
         </div>
         <div id="warningBox" class="warning hidden"></div>
-        <div id="itemGroups" class="item-groups" tabindex="0" role="region" aria-label="库存物品"></div>
+        <div class="inventory-layout">
+          <div id="itemGroups" class="item-groups" tabindex="0" role="region" aria-label="库存物品"></div>
+          <aside id="marketReference" class="market-reference hidden" aria-label="市场参考" aria-live="polite">
+            <strong id="referenceName"></strong>
+            <small>市场参考 · 买家支付价</small>
+            <div>市场底价 <b id="referenceLowest"></b></div>
+            <div>最高求购价 <b id="referenceHighest"></b></div>
+            <small id="referenceTime"></small>
+            <button id="refreshReference" class="secondary" type="button">刷新行情</button>
+          </aside>
+        </div>
+        <small id="referenceHint" class="reference-hint hidden">点击物品仅切换参考行情，不改变出售顺序或范围。</small>
 
         <div class="panel-tools">
           <span id="quoteExpiry" class="quote-expiry"></span>

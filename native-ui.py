@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Windows native UI for Steam Quick Sell."""
+"""Windows native UI for EasySell."""
 
 import json
 import math
@@ -33,7 +33,8 @@ from update_support import (
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / ".data"
 UI_PREFERENCES = DATA_DIR / "ui-preferences.json"
-APP_VERSION = "1.2.3"
+APP_NAME = "EasySell"
+APP_VERSION = "1.3.0"
 BG = "#edf0fa"
 BG_END = "#dbd7f3"
 PANEL = "#ffffff"
@@ -130,50 +131,20 @@ class ApiError(RuntimeError):
         self.status = status
 
 
-def configure_restore_cover(root):
-    if os.name != "nt":
-        return
-    dismissed = None
-    mapped_once = False
-    cover = tk.Label(root, text="正在恢复窗口…", bd=0, highlightthickness=0,
-                     font=("Microsoft YaHei UI", 10), takefocus=False)
-    for button in (1, 2, 3):
-        cover.bind(f"<ButtonPress-{button}>", lambda _event: "break")
-        cover.bind(f"<ButtonRelease-{button}>", lambda _event: "break")
+def show_main_window(root):
+    if os.name == "nt":
+        try:
+            import window_restore
 
-    def cancel_hide():
-        nonlocal dismissed
-        if dismissed is not None:
-            root.after_cancel(dismissed)
-            dismissed = None
-
-    def hide_cover():
-        nonlocal dismissed
-        dismissed = None
-        cover.place_forget()
-
-    def restored(event):
-        nonlocal dismissed, mapped_once
-        if event.widget is not root:
-            return
-        if not mapped_once:
-            mapped_once = True
-            return
-        # The scroll canvas contains many child windows that repaint separately
-        # after a minimize. A single themed surface covers the incomplete frame.
-        cancel_hide()
-        dark = root.cget("bg") == DARK_BG
-        cover.configure(bg=root.cget("bg"), fg=DARK_FOREGROUNDS[MUTED] if dark else MUTED)
-        cover.place(x=0, y=0, relwidth=1, relheight=1)
-        cover.lift()
-        dismissed = root.after(140, hide_cover)
-
-    def unmapped(event):
-        if event.widget is root:
-            cancel_hide()
-
-    root.bind("<Unmap>", unmapped, add="+")
-    root.bind("<Map>", restored, add="+")
+            # Tk keeps WS_EX_LAYERED after opacity returns to 100%. Both
+            # values round to 255 on Windows. Do this once, while withdrawn.
+            root.attributes("-alpha", 0.999)
+            root.attributes("-alpha", 1.0)
+            window_restore.install(root)
+        except (ImportError, AttributeError, OSError, tk.TclError):
+            # A missing Windows API must not prevent the normal Tk window.
+            pass
+    root.deiconify()
 
 
 def blend_color(start, end, fraction):
@@ -416,11 +387,11 @@ class GradientHeader(tk.Canvas):
         self.create_polygon(
             *rounded_points(16, 18, 43, 43, 12), smooth=True, splinesteps=20, fill=BLUE, outline=""
         )
-        self.mark = self.create_text(37, 39, text="E/S", fill="#d5e2ec", font=("Segoe UI", 13, "bold"))
+        self.mark = self.create_text(37, 39, text="ES", fill="#d5e2ec", font=("Segoe UI", 13, "bold"))
         self.avatar = self.create_image(37, 39, image=avatar, state="hidden") if avatar else None
         self.avatar_shown = False
-        self.title = self.create_text(75, 27, text="Steam 库存一键出售", fill="white",
-                                      font=("Microsoft YaHei UI", 21, "bold"), anchor="w")
+        self.title = self.create_text(75, 27, text=APP_NAME, fill="white",
+                                      font=("Segoe UI", 21, "bold"), anchor="w")
         self.version = self.create_text(76, 58, text=f"本地运行 · v{APP_VERSION}", fill=HEADER_MUTED,
                                         font=("Microsoft YaHei UI", 9), anchor="w")
         self.status = self.create_text(0, 0, anchor="e", text="● 正在启动后台…",
@@ -441,6 +412,8 @@ class GradientHeader(tk.Canvas):
 
     def layout_header(self, event):
         width, height = event.width, event.height
+        if self.gradient.size == (width, height):
+            return
         self.gradient.resize(width, height)
         self.coords(self.status, width - 16, 26)
         self.coords(self.actions_window, width - 16, 42)
@@ -449,11 +422,11 @@ class GradientHeader(tk.Canvas):
 class SteamQuickSellApp:
     def __init__(self, root):
         self.root = root
-        self.root.title(f"Steam 库存一键出售 v{APP_VERSION}")
+        self.root.title(f"{APP_NAME} v{APP_VERSION}")
         self.root.geometry("980x780")
         self.root.minsize(620, 460)
         self.root.configure(bg=BG)
-        icon_path = ROOT / "assets" / "efficent_sell_es_transparent.ico"
+        icon_path = ROOT / "assets" / "es-moon.ico"
         if icon_path.exists():
             try:
                 self.root.iconbitmap(default=str(icon_path))
@@ -471,6 +444,9 @@ class SteamQuickSellApp:
         self.quote_after = None
         self.quote_revision = 0
         self.quote_ready = False
+        self.reference_after = None
+        self.reference_revision = 0
+        self.reference_index = None
         self.estimated_receive = None
         self.preview_deadline = None
         self.expiry_after = None
@@ -807,10 +783,11 @@ class SteamQuickSellApp:
             window=self.scroll_content,
             anchor="nw",
         )
-        self.scroll_content.bind("<Configure>", self.schedule_scroll_layout)
-        # Collapsing cards at the bottom can move the entire form offscreen.
-        # Tk then unmaps the window instead of sending a resize event.
-        self.scroll_content.bind("<Unmap>", self.schedule_scroll_layout)
+        self.scroll_content.bind("<Configure>", self.check_form_height)
+        # A shorter form can disappear above the viewport without a Configure.
+        # Recheck on return too, in case cards collapsed while minimized.
+        self.scroll_content.bind("<Unmap>", self.check_form_height)
+        self.canvas.bind("<Map>", self.check_form_height)
         self.scene_canvas.bind("<Configure>", self.schedule_scroll_layout)
 
         header = GradientHeader(outer, self.scene.avatar)
@@ -1097,12 +1074,16 @@ class SteamQuickSellApp:
         )
         self.live_inventory_label.pack(side="right")
 
-        tree_wrap = tk.Frame(self.preview_card, bg=PANEL)
-        tree_wrap.pack(fill="both", expand=True, padx=20)
+        inventory = tk.Frame(self.preview_card, bg=PANEL)
+        inventory.pack(fill="both", expand=True, padx=20)
+        self.build_reference_panel(inventory)
+        tree_wrap = tk.Frame(inventory, bg=PANEL)
+        tree_wrap.pack(side="left", fill="both", expand=True)
         self.items_tree = ttk.Treeview(
             tree_wrap,
             columns=("name", "game", "count", "market_price"),
             show="headings",
+            selectmode="browse",
             height=5,
             style="Dark.Treeview",
         )
@@ -1112,8 +1093,8 @@ class SteamQuickSellApp:
         self.items_tree.heading("market_price", text="每件价格")
         # Start small enough to fit the narrowest form; ttk expands these two
         # columns into spare room, keeping the quantity and price visible.
-        self.items_tree.column("name", width=185, minwidth=130, anchor="w")
-        self.items_tree.column("game", width=110, minwidth=90, anchor="w")
+        self.items_tree.column("name", width=134, minwidth=130, anchor="w")
+        self.items_tree.column("game", width=90, minwidth=90, anchor="w")
         self.items_tree.column("count", width=86, stretch=False, anchor="center")
         self.items_tree.column("market_price", width=118, stretch=False, anchor="e")
         self.items_tree.tag_configure("even", background=PANEL_2)
@@ -1122,6 +1103,11 @@ class SteamQuickSellApp:
         self.items_tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.items_tree.pack(side="left", fill="both", expand=True)
+        self.items_tree.bind("<<TreeviewSelect>>", self.select_reference)
+        self.reference_detail = tk.Label(
+            self.preview_card, bg=PANEL, fg=MUTED, anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 9),
+        )
 
         self.preview_summary = tk.Label(
             self.preview_card,
@@ -1538,6 +1524,50 @@ class SteamQuickSellApp:
             bd=0,
         )
 
+    def build_reference_panel(self, parent):
+        panel = self.reference_panel = tk.Frame(parent, bg=LISTING_PANEL, width=184,
+                                               highlightbackground=LINE, highlightthickness=1)
+        panel.pack_propagate(False)
+
+        def label(text, color, bold=False):
+            widget = tk.Label(panel, text=text, bg=LISTING_PANEL, fg=color, anchor="w",
+                              font=("Microsoft YaHei UI", 9, "bold" if bold else "normal"))
+            widget.pack(fill="x", padx=10, expand=True)
+            return widget
+
+        def price_row(title, color):
+            line = tk.Frame(panel, bg=LISTING_PANEL)
+            line.pack(fill="x", padx=10, expand=True)
+            tk.Label(line, text=title, bg=LISTING_PANEL, fg=TEXT,
+                     font=("Microsoft YaHei UI", 9)).pack(side="left")
+            value = tk.Label(line, bg=LISTING_PANEL, fg=color, font=("Microsoft YaHei UI", 9, "bold"))
+            value.pack(side="right")
+            return value
+
+        self.reference_name = label("", TEXT, True)
+        label("每件 · 买家支付价", MUTED)
+        self.reference_lowest = price_row("市场底价", GREEN)
+        self.reference_highest = price_row("最高求购价", AMBER)
+        self.reference_time = label("", MUTED)
+        self.reference_refresh = self.button(panel, "刷新行情", lambda: self.select_reference(refresh=True),
+                                             SOFT_BLUE, BLUE)
+        self.reference_refresh.configure(pady=4, padx=6, font=("Microsoft YaHei UI", 9))
+        self.reference_refresh.pack(fill="x", padx=10, pady=(0, 6))
+
+    def check_form_height(self, event):
+        # Moving the form while scrolling doesn't change the scroll range.
+        if event.type == tk.EventType.Configure:
+            height = event.height
+        else:
+            if not self.canvas.winfo_ismapped():
+                return
+            bounds = self.canvas.bbox(self.canvas_window)
+            if not bounds:
+                return
+            height = bounds[3]
+        if not self.scroll_region or self.scroll_region[3] != height:
+            self.schedule_scroll_layout()
+
     def schedule_scroll_layout(self, _event=None):
         if not self.closing and self.scroll_layout_callback is None:
             self.scroll_layout_callback = self.root.after_idle(self.update_scroll_region)
@@ -1545,6 +1575,8 @@ class SteamQuickSellApp:
     def update_scroll_region(self):
         self.scroll_layout_callback = None
         width, height = self.scene_canvas.winfo_width(), self.scene_canvas.winfo_height()
+        if min(width, height) < 2 or not self.scene_canvas.winfo_ismapped():
+            return
         if self.viewport_size != (width, height):
             self.viewport_size = (width, height)
             art_space = self.scene.resize(width, height)
@@ -1582,7 +1614,7 @@ class SteamQuickSellApp:
         wrap_width = max(200, content_width - 72)
         for label in (
             self.category_help, self.quote_label, self.result_summary,
-            self.confirm_check, self.preview_warning, self.delist_status
+            self.confirm_check, self.preview_warning, self.delist_status, self.reference_detail
         ):
             label.configure(wraplength=wrap_width)
         self.update_hint.configure(wraplength=max(200, wrap_width - 150))
@@ -2303,8 +2335,68 @@ class SteamQuickSellApp:
         )
         self.show_error(error)
 
+    def clear_reference(self):
+        if self.reference_after is not None:
+            self.root.after_cancel(self.reference_after)
+            self.reference_after = None
+        self.reference_revision += 1
+        self.reference_index = None
+        self.reference_panel.pack_forget()
+        self.reference_detail.pack_forget()
+
+    def select_reference(self, _event=None, *, refresh=False):
+        preview = self.preview
+        selection = self.items_tree.selection()
+        if not preview or preview.get("marketPriceMode") or not selection or self.quote_expired():
+            return
+        index = self.items_tree.index(selection[0])
+        if not refresh and self.reference_index == index:
+            return
+        self.reference_index = index
+        self.reference_revision += 1
+        revision = self.reference_revision
+        if self.reference_after is not None:
+            self.root.after_cancel(self.reference_after)
+        group = preview["groups"][index]
+        self.reference_name.configure(text=f"参考行情  ·  {index + 1} / {len(preview['groups'])}")
+        self.reference_detail.configure(text=f"查看行情：{group['name']} · {group.get('appName', '')}")
+        self.reference_detail.pack(fill="x", padx=20, pady=(4, 0), before=self.preview_summary)
+        self.reference_lowest.configure(text="—")
+        self.reference_highest.configure(text="—")
+        self.reference_time.configure(text="正在读取行情…")
+        self.reference_refresh.configure(state="disabled")
+        payload = {"previewId": preview["previewId"], "groupIndex": index, "refresh": refresh}
+
+        def show(result, error=None):
+            if self.preview is not preview or revision != self.reference_revision or self.quote_expired():
+                return
+            if result.get("currency"):
+                self.show_wallet_currency(result["currency"])
+            self.reference_lowest.configure(text=result.get("lowest") or "读取失败")
+            self.reference_highest.configure(text=result.get("highest") or "读取失败")
+            if error is not None:
+                status = "钱包配置读取失败" if "钱包" in str(error) else "行情请求失败"
+                reason = str(error) if isinstance(error, ApiError) else "连接超时，请稍后刷新"
+                self.reference_detail.configure(text=f"{group['name']} · {reason}")
+            elif not result.get("lowest") and not result.get("highest"):
+                status = "行情暂不可用"
+            else:
+                status = time.strftime("%H:%M:%S 更新", time.localtime(result["asOf"] / 1000))
+            self.reference_time.configure(text=status)
+            self.reference_refresh.configure(state="normal")
+
+        def load():
+            self.reference_after = None
+            self.run_async(
+                lambda: self.api("/api/market/reference", "POST", payload, timeout=20),
+                show, lambda error: show({}, error),
+            )
+
+        self.reference_after = self.root.after(0 if refresh else 180, load)
+
     def render_preview(self, preview, refreshed=False):
         self.reset_scan_buttons()
+        self.clear_reference()
         self.preview = preview
         if preview.get("currency"):
             self.show_wallet_currency(preview["currency"])
@@ -2316,6 +2408,8 @@ class SteamQuickSellApp:
         )
         self.refresh_expiry()
         market_price_mode = preview.get("marketPriceMode")
+        reference = not market_price_mode and bool(preview.get("groups")) and not self.quote_expired()
+        self.items_tree.configure(displaycolumns=("name", "game", "count") if reference else "#all")
         self.items_tree.heading(
             "market_price",
             text=(
@@ -2339,6 +2433,12 @@ class SteamQuickSellApp:
                     group.get("marketPriceFormatted") or "—",
                 ),
             )
+        if reference:
+            self.reference_panel.pack(side="right", fill="y", padx=(10, 0), before=self.items_tree.master)
+            first = self.items_tree.get_children()[0]
+            self.items_tree.selection_set(first)
+            self.items_tree.focus(first)
+            self.select_reference()
         count = int(preview.get("usableCount", 0))
         updated_at = time.strftime("%H:%M:%S")
         self.live_inventory_label.configure(
@@ -2370,6 +2470,8 @@ class SteamQuickSellApp:
                 +
                 f"扫描 {preview.get('scannedContexts', 0)} 个库存 · "
                 f"检查 {preview.get('scannedAssets', 0)} 件物品"
+                + ("\n点击物品仅切换参考行情，不改变出售顺序或范围。"
+                   if reference and len(preview["groups"]) > 1 else "")
             )
         )
         self.confirm_var.set(False)
@@ -2437,10 +2539,13 @@ class SteamQuickSellApp:
             self.root.after_cancel(self.expiry_after)
             self.expiry_after = None
         if not self.preview or self.preview_deadline is None:
+            if not self.preview:
+                self.clear_reference()
             self.expiry_label.configure(text="")
             return
         remaining = math.ceil(self.preview_deadline - time.monotonic())
         if remaining <= 0:
+            self.clear_reference()
             self.expiry_label.configure(text="报价已过期，请重新扫描", fg=self.theme_fg(RED))
             self.confirm_var.set(False)
             self.schedule_quote()
@@ -2877,6 +2982,7 @@ class SteamQuickSellApp:
         if self.closing:
             return
         self.closing = True
+        self.clear_reference()
         self.job_polling = False
         if self.scroll_layout_callback is not None:
             self.root.after_cancel(self.scroll_layout_callback)
@@ -2902,8 +3008,7 @@ def main():
     root.withdraw()
     app = SteamQuickSellApp(root)
     root.update_idletasks()
-    configure_restore_cover(root)
-    root.deiconify()
+    show_main_window(root)
     auto_close_ms = int(os.environ.get("STEAM_QUICK_SELL_UI_AUTOCLOSE_MS", "0"))
     if auto_close_ms > 0:
         root.after(auto_close_ms, app.close)
@@ -2915,7 +3020,7 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         try:
-            messagebox.showerror("Steam 一键出售", str(exc))
+            messagebox.showerror(APP_NAME, str(exc))
         except Exception:
             pass
         raise
