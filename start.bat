@@ -1,7 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if exist "%~dp0install-shortcut.ps1" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-shortcut.ps1" -Silent >nul 2>&1
 if exist "node_modules\playwright-core" goto run
 
 echo Installing required components...
@@ -9,6 +8,7 @@ call npm.cmd install
 if errorlevel 1 goto install_failed
 
 :run
+if exist "%~dp0install-shortcut.ps1" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-shortcut.ps1" -Silent >nul 2>&1
 start "" pythonw.exe "native-ui.py"
 if errorlevel 1 goto run_failed
 exit /b 0

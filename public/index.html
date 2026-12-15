@@ -7,32 +7,81 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-scan" viewBox="0 0 24 24">
+      <circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>
+    </symbol>
+    <symbol id="icon-listing" viewBox="0 0 24 24">
+      <path d="M8 5H5v16h14V5h-3M8 3h8v5H8zM9 12h6m-6 4h6"/>
+    </symbol>
+    <symbol id="icon-instant" viewBox="0 0 24 24">
+      <path d="m13 2-9 12h7l-1 8 10-13h-7l1-7z"/>
+    </symbol>
+    <symbol id="icon-update" viewBox="0 0 24 24">
+      <path d="M20 9a8 8 0 0 0-14-3L4 9m0-5v5h5m-5 6a8 8 0 0 0 14 3l2-3m0 5v-5h-5"/>
+    </symbol>
+    <path id="spark" d="M0-7 1.6-1.7 6 0 1.6 1.7 0 7-1.6 1.7-6 0-1.6-1.7Z"/>
+  </svg>
+  <svg class="horizon" viewBox="0 0 1200 180" preserveAspectRatio="none" aria-hidden="true">
+    <g fill="var(--sky-star)">
+      <use href="#spark" x="94" y="42"/><use href="#spark" x="320" y="69"/>
+      <use href="#spark" x="756" y="41"/><use href="#spark" x="1080" y="59"/>
+      <circle cx="144" cy="60" r="2"/><circle cx="368" cy="51" r="2"/>
+      <circle cx="580" cy="88" r="2"/><circle cx="792" cy="58" r="2"/>
+      <circle cx="944" cy="71" r="2"/><circle cx="1148" cy="31" r="2"/>
+    </g>
+    <path fill="var(--ridge-far)" d="M0 93 120 70 232 105 305 94 522 140 716 99 827 115 988 68 1067 94 1200 52V180H0Z"/>
+    <path fill="var(--ridge-mid)" d="M0 62 83 92 137 85 332 135 470 115 670 153 880 113 998 128 1123 91 1200 112V180H0Z"/>
+    <path fill="var(--ridge-near)" d="M0 118 101 108 260 151 417 135 558 161 762 137 898 153 1050 115 1125 129 1200 89V180H0Z"/>
+  </svg>
+  <div class="moon-scene" aria-hidden="true">
+    <svg viewBox="0 0 320 560" fill="var(--sky-star)">
+      <circle cx="160" cy="139" r="120" fill="var(--moon)"/>
+      <g stroke="currentColor" fill="none">
+        <circle cx="160" cy="139" r="128"/>
+        <circle cx="160" cy="139" r="116"/>
+      </g>
+      <use href="#spark" x="54" y="67"/><use href="#spark" x="264" y="45"/>
+      <use href="#spark" x="33" y="166"/><use href="#spark" x="305" y="121"/>
+      <use href="#spark" x="292" y="370"/><use href="#spark" x="26" y="397"/>
+      <circle cx="66" cy="43" r="2"/><circle cx="288" cy="85" r="2"/>
+      <circle cx="280" cy="383" r="2"/><circle cx="15" cy="344" r="2"/>
+    </svg>
+    <img src="/moon-dragon.png" width="937" height="1679" alt="" draggable="false">
+  </div>
   <main class="shell">
     <header class="topbar">
-      <div>
-        <div class="eyebrow">LOCAL STEAM TOOL</div>
-        <h1>库存一键出售</h1>
+      <div class="heading-brand">
+        <div class="brand-mark" aria-hidden="true">E/S</div>
+        <div>
+          <h1>Steam 库存一键出售</h1>
+          <p class="version">本地运行</p>
+        </div>
       </div>
       <div id="account" class="account">
         <span id="statusDot" class="dot"></span>
         <span id="statusText">正在检查登录状态…</span>
+        <button id="themeButton" class="theme-button" type="button" aria-label="深色模式" aria-pressed="false">切换深色</button>
         <button id="logoutButton" class="text-button hidden" type="button">退出工具登录</button>
       </div>
     </header>
 
     <section id="loginPanel" class="card login-card hidden">
       <div>
-        <h2>先连接 Steam</h2>
-        <p>登录会在独立的 Steam 官方页面完成。工具不会读取或保存你的密码。</p>
+        <h2 id="loginTitle">先连接 Steam</h2>
+        <p id="loginHint">登录会在独立的 Steam 官方页面完成。工具不会读取或保存你的密码。</p>
       </div>
       <button id="loginButton" class="primary" type="button">打开 Steam 登录</button>
     </section>
 
     <section id="workspace" class="workspace hidden">
-      <section class="card form-card">
-        <div class="step-label"><span>1</span> 选择商品与出售方式</div>
+      <section class="card form-card sale-workspace">
+        <div class="delist-header">
+          <h2 class="section-title">选择商品与出售方式</h2>
+          <button id="openDelist" class="secondary" type="button">市场下架</button>
+        </div>
         <div class="filter-grid">
-          <div>
+          <div class="filter-field">
             <label for="category">商品种类</label>
             <select id="category">
               <option value="all">全部可售商品</option>
@@ -42,12 +91,12 @@
               <option value="specific">特定商品</option>
             </select>
           </div>
-          <div>
+          <div class="filter-field">
             <label for="itemName">搜索商品</label>
             <input id="itemName" type="text" maxlength="160"
                    placeholder="输入名称或关键词" autocomplete="off" disabled>
           </div>
-          <div>
+          <div class="filter-field">
             <label for="matchMode">匹配方式</label>
             <select id="matchMode" disabled>
               <option value="contains">包含关键词</option>
@@ -59,23 +108,59 @@
         <div class="sale-mode-grid">
           <div class="sale-mode-card">
             <strong>上架出售</strong>
-            <span>自定义价格，或跟随当前市场最低价创建挂单</span>
+            <span>自定义价格，或按市场最低价挂单</span>
             <div class="sale-actions">
-              <button id="scanButton" class="primary" type="button">扫描后自定义价格</button>
-              <button id="lowestButton" class="market-lowest" type="button">以市场底价上架</button>
+              <button id="scanButton" class="primary icon-button" type="button">
+                <svg class="button-icon" aria-hidden="true"><use href="#icon-scan"/></svg>
+                <span>扫描后自定义价格</span>
+              </button>
+              <button id="lowestButton" class="market-lowest icon-button" type="button">
+                <svg class="button-icon" aria-hidden="true"><use href="#icon-listing"/></svg>
+                <span>以市场底价上架</span>
+              </button>
             </div>
           </div>
           <div class="sale-mode-card instant">
             <strong>即时出售</strong>
-            <span>按当前最高求购价优先成交</span>
-            <button id="highestButton" class="market-highest" type="button">以最高求购价出售</button>
+            <span>按最高求购价优先成交</span>
+            <div class="sale-actions">
+              <button id="highestButton" class="market-highest icon-button" type="button">
+                <svg class="button-icon" aria-hidden="true"><use href="#icon-instant"/></svg>
+                <span>以最高求购价出售</span>
+              </button>
+            </div>
           </div>
         </div>
+        <div id="scanStatus" class="scan-status hidden" role="status">
+          <span id="scanStatusText"></span>
+          <div class="scan-track" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <section id="delistPanel" class="card form-card hidden">
+        <div class="delist-header">
+          <h2 class="section-title">市场下架</h2>
+          <button id="refreshDelist" class="secondary icon-button" type="button">
+            <svg class="button-icon" aria-hidden="true"><use href="#icon-update"/></svg>
+            <span>刷新挂单</span>
+          </button>
+        </div>
+        <div class="delist-fields">
+          <label>挂单关键词 <input id="delistQuery" type="text" maxlength="160" placeholder="输入物品名称或关键词"></label>
+          <label>下架件数 <input id="delistQuantity" type="number" min="1" step="1" inputmode="numeric" value="1"></label>
+        </div>
+        <p id="delistStatus" class="hint" role="status"></p>
+        <div id="delistItems" class="result-list" tabindex="0" role="region" aria-label="当前在售挂单"></div>
+        <div class="delist-actions">
+          <button id="delistSelected" class="primary" type="button" disabled>按数量下架</button>
+          <button id="delistAll" class="secondary" type="button" disabled>一键下架全部</button>
+        </div>
+        <div id="delistResults" class="result-list hidden" tabindex="0" role="region" aria-label="下架结果"></div>
       </section>
 
       <section id="previewPanel" class="card preview-card hidden">
         <div class="preview-heading">
-          <div class="step-label"><span>2</span> 核对与定价</div>
+          <h2 class="section-title">库存与定价</h2>
           <span id="liveInventory" class="live-inventory">库存快照</span>
         </div>
         <div class="summary-grid">
@@ -84,8 +169,15 @@
           <div><strong id="assetCount">0</strong><span>已检查物品</span></div>
         </div>
         <div id="warningBox" class="warning hidden"></div>
-        <div id="itemGroups" class="item-groups"></div>
+        <div id="itemGroups" class="item-groups" tabindex="0" role="region" aria-label="库存物品"></div>
 
+        <div class="panel-tools">
+          <span id="quoteExpiry" class="quote-expiry"></span>
+          <button id="rescanButton" class="secondary icon-button" type="button">
+            <svg class="button-icon" aria-hidden="true"><use href="#icon-update"/></svg>
+            <span>按原条件重扫</span>
+          </button>
+        </div>
         <div class="pricing">
           <div>
             <label for="quantity">出售数量</label>
@@ -109,18 +201,29 @@
           <input id="confirmCheck" type="checkbox">
           我已核对物品、数量和每件价格，确认创建市场挂单
         </label>
-        <button id="sellButton" class="danger" type="button" disabled>一键出售</button>
+        <button id="sellButton" class="danger icon-button" type="button" disabled>
+          <svg class="button-icon" aria-hidden="true"><use href="#icon-listing"/></svg>
+          <span id="sellButtonLabel">一键出售</span>
+        </button>
       </section>
 
       <section id="progressPanel" class="card progress-card hidden">
-        <div class="step-label"><span>3</span> 上架进度</div>
+        <h2 class="section-title">上架进度</h2>
         <div class="progress-heading">
           <strong id="progressText">准备中…</strong>
           <span id="progressNumbers"></span>
         </div>
         <div class="progress-track"><div id="progressBar"></div></div>
         <div id="resultSummary" class="result-summary"></div>
-        <div id="resultList" class="result-list"></div>
+        <div class="panel-tools result-tools">
+          <select id="resultFilter" aria-label="筛选出售结果">
+            <option value="all">全部结果</option>
+            <option value="attention">失败及待核实</option>
+            <option value="confirmation">待手机或邮箱确认</option>
+          </select>
+          <button id="copyResultsButton" class="secondary" type="button">复制结果</button>
+        </div>
+        <div id="resultList" class="result-list" tabindex="0" role="region" aria-label="上架结果"></div>
       </section>
     </section>
 

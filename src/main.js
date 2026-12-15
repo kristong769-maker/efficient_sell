@@ -4,7 +4,12 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { chromium } = require("playwright-core");
+const { parseModernListings, parseLegacyListings, planDelist } = require("./market-delist");
+const { STEAM_MARKET_LINK, createCommunityPageResolver } = require("./steam-community-page");
+const { createSteamClient } = require("./steam-client");
 const {
   activeListingAssetKeys,
   buyerPriceForDesiredReceive,
@@ -26,6 +31,7 @@ const {
   normalizeMarketPriceMode,
   parseDisplayPrice,
   parseEmbeddedJson,
+  prepareSale,
   sleep
 } = require("./steam-utils");
 
@@ -40,6 +46,7 @@ const APP_TOKEN = process.env.STEAM_QUICK_SELL_APP_TOKEN
   || crypto.randomBytes(32).toString("hex");
 const MAX_MATCHED_UNITS = 500;
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
+const MARKET_QUOTE_TTL_MS = { highest_buy: 30_000, lowest: 60_000 };
 const SELL_CONCURRENCY = Math.min(
   8,
   Math.max(1, Number(process.env.STEAM_SELL_CONCURRENCY || 2))
@@ -63,6 +70,9 @@ const HIGHEST_BUY_BATCH_TIMEOUT_MS = Number.isFinite(configuredHighestBuyTimeout
 const ACTIVE_LISTING_PAGE_SIZE = 100;
 const MAX_ACTIVE_LISTING_PAGES = 50;
 const ACTIVE_LISTING_TOTAL_TIMEOUT_MS = 10_000;
+const DELIST_LISTING_TIMEOUT_MS = 75_000;
+const DELIST_MODERN_PAGE_SIZE = 50;
+const LEGACY_MARKET_LISTING_UNSUPPORTED = /HTTP (?:400|404|405|501)\b/;
 const SELL_VERIFY_INVENTORY_TIMEOUT_MS = 10_000;
 const SELL_VERIFY_CONTEXT_CONCURRENCY = 2;
 const SELL_VERIFY_SETTLE_MS = 750;
@@ -72,7 +82,6 @@ const STEAM_CDP_PORT = Number(process.env.STEAM_CDP_PORT || 8080);
 
 let browserContext;
 let browserExecutable;
-let remoteBrowser;
 let appPage;
 let loginPage;
 let server;
@@ -80,7 +89,21 @@ let walletCache;
 let walletFetchPromise;
 const previews = new Map();
 const jobs = new Map();
+const delistSnapshots = new Map();
 const marketItemNameIdCache = new Map();
+const execFileAsync = promisify(execFile);
+const steamClient = createSteamClient({ port: STEAM_CDP_PORT });
+const getSteamClientPage = createCommunityPageResolver({
+  connect: () => steamClient,
+  openMarket: () => {
+    if (process.platform !== "win32") throw new Error("Steam 市场自动打开仅支持 Windows");
+    const launcher = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "rundll32.exe");
+    return execFileAsync(launcher, ["url.dll,FileProtocolHandler", STEAM_MARKET_LINK], {
+      windowsHide: true, timeout: 5000
+    });
+  },
+  wait: sleep
+});
 
 function jsonResponse(response, status, body) {
   const payload = JSON.stringify(body);
@@ -134,6 +157,7 @@ function contentType(filePath) {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
+    ".png": "image/png",
     ".svg": "image/svg+xml"
   }[extension] || "application/octet-stream";
 }
@@ -167,12 +191,12 @@ function serveStatic(response, pathname) {
 }
 
 async function steamCookies() {
-  if (STEAM_CLIENT_MODE) await connectToSteamClient();
   if (!browserContext) return [];
   return browserContext.cookies(["https://steamcommunity.com", "https://store.steampowered.com"]);
 }
 
 async function getSession() {
+  if (STEAM_CLIENT_MODE) return (await checkSteamLogin()).session ?? null;
   const cookies = await steamCookies();
   const secureCookie = cookies.find((cookie) => cookie.name === "steamLoginSecure");
   const sessionCookie = cookies.find(
@@ -194,6 +218,7 @@ async function getText(url, options = {}) {
   if (STEAM_CLIENT_MODE) {
     const result = await steamClientFetch(url, {
       method: "GET",
+      headers: options.headers,
       timeoutMs: Number(options.timeoutMs || 15_000)
     });
     if (!result.ok) {
@@ -256,11 +281,195 @@ async function fetchActiveMarketListingAssetKeys() {
   throw new Error("当前市场挂单数量过多，无法完成安全扫描");
 }
 
+async function fetchOwnMarketListings(preferredProtocol) {
+  const deadline = Date.now() + DELIST_LISTING_TIMEOUT_MS;
+  let protocol = preferredProtocol || "modern";
+  let expectedTotal;
+  const listings = new Map();
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("读取在售挂单超时，请刷新重试");
+    const start = listings.size;
+    let next;
+    if (protocol === "modern") {
+      const url = new URL("https://steamcommunity.com/market/actions");
+      url.searchParams.set("q", "QueryMyListings");
+      url.searchParams.set("qp", JSON.stringify([start, DELIST_MODERN_PAGE_SIZE, {
+        bGetAllData: true, category: "active"
+      }]));
+      try {
+        next = parseModernListings(JSON.parse(await getText(url.href, {
+          timeoutMs: Math.min(7000, remaining),
+          headers: { "x-valve-request-type": "queryAction" }
+        })), start);
+      } catch (error) {
+        if (start || preferredProtocol || !LEGACY_MARKET_LISTING_UNSUPPORTED.test(errorMessage(error))) throw error;
+        protocol = "legacy";
+      }
+    }
+    if (protocol === "legacy") {
+      const url = new URL("https://steamcommunity.com/market/mylistings");
+      url.search = new URLSearchParams({ start: String(start), count: String(ACTIVE_LISTING_PAGE_SIZE) });
+      next = parseLegacyListings(JSON.parse(await getText(url.href, {
+        timeoutMs: Math.max(1, Math.min(7000, deadline - Date.now()))
+      })), start);
+    }
+    expectedTotal ??= next.total;
+    if (expectedTotal !== next.total
+      || new Set(next.listings.map((listing) => listing.listingId)).size !== next.listings.length
+      || next.listings.some((listing) => listings.has(listing.listingId))) {
+      throw new Error("读取期间挂单发生变化，请刷新后重试");
+    }
+    for (const listing of next.listings) listings.set(listing.listingId, listing);
+    if (!next.more && listings.size === expectedTotal) return { protocol, listings: [...listings.values()] };
+    if (!next.listings.length || !next.more || listings.size >= expectedTotal) {
+      throw new Error("未读取到完整的在售挂单，请刷新后重试");
+    }
+  }
+}
+
+function rememberDelistSnapshot(steamId, market) {
+  const now = Date.now();
+  for (const [id, snapshot] of delistSnapshots) {
+    if (snapshot.expiresAt <= now) delistSnapshots.delete(id);
+  }
+  const snapshot = { ...market, steamId, expiresAt: now + PREVIEW_TTL_MS, id: crypto.randomUUID() };
+  delistSnapshots.set(snapshot.id, snapshot);
+  return { id: snapshot.id, listings: snapshot.listings };
+}
+
+async function loadDelistSnapshot() {
+  const session = await getSession();
+  if (!session) throw new Error("请先登录 Steam");
+  const market = await fetchOwnMarketListings();
+  if ((await getSession())?.steamId !== session.steamId) throw new Error("Steam 账号已切换，请重新读取挂单");
+  assertMarketIdle();
+  return rememberDelistSnapshot(session.steamId, market);
+}
+
+async function cancelMarketListing(session, protocol, listingId) {
+  const modern = protocol === "modern";
+  const url = modern ? "https://steamcommunity.com/market/actions"
+    : "https://steamcommunity.com/market/removelisting/" + listingId;
+  const headers = modern ? { "x-valve-request-type": "mutationAction", "Content-Type": "application/json; charset=utf-8" } : {};
+  const payload = modern ? { data: { m: "CancelSellListing", mp: [listingId] } }
+    : { form: { sessionid: session.sessionId } };
+  try {
+    const result = STEAM_CLIENT_MODE
+      ? await steamClientFetch(url, { method: "POST", timeoutMs: 12_000, redirect: "error", headers, ...payload })
+      : await browserContext.request.post(url, {
+        timeout: 12_000, failOnStatusCode: false, maxRedirects: 0,
+        headers: { ...headers, Origin: "https://steamcommunity.com", Referer: "https://steamcommunity.com/market/" },
+        ...payload
+      }).then(async (response) => ({ ok: response.ok(), status: response.status(), text: await response.text() }));
+    const { status } = result;
+    if (status === 429) return { rateLimited: true, message: "Steam 限流" };
+    if (status === 401 || status === 403 || (status >= 300 && status < 400)) {
+      return { fatal: true, message: "Steam 登录已失效或市场操作受限" };
+    }
+    if (status === 408 || status >= 500) return { uncertain: true, message: "Steam 响应异常，结果待核实" };
+    if (!result.ok) return { message: "Steam 拒绝下架（HTTP " + status + "）" };
+    if (!modern && !result.text.trim()) return { ok: true };
+    const data = JSON.parse(result.text);
+    if (modern && data?.data === 1) return { ok: true };
+    if (!modern && data && typeof data === "object" && !Array.isArray(data)
+      && (Object.keys(data).length === 0 || data.success === true || Number(data.success) === 1)) {
+      return { ok: true };
+    }
+    if ((modern && typeof data?.data === "number") || data?.success === false || data?.success === 0) {
+      return { message: String(data?.message || "Steam 拒绝下架") };
+    }
+    return { uncertain: true, message: "Steam 返回未知结果，请核实挂单" };
+  } catch {
+    return { uncertain: true, message: "连接中断或响应无法识别，结果待核实" };
+  }
+}
+
+async function runDelistJob(job, snapshot, selected) {
+  job.state = "preparing";
+  job.statusText = "正在核对当前在售挂单…";
+  const session = await getSession();
+  if (session?.steamId !== snapshot.steamId) throw new Error("Steam 登录已失效或账号已切换");
+  const market = await fetchOwnMarketListings(snapshot.protocol);
+  if ((await getSession())?.steamId !== snapshot.steamId) throw new Error("Steam 账号已切换");
+  const liveById = new Map(market.listings.map((listing) => [listing.listingId, listing]));
+  job.state = "running";
+  let stop;
+  for (const listing of selected) {
+    let result;
+    if (stop) {
+      result = { skipped: true, message: stop };
+    } else if (liveById.get(listing.listingId)?.amount !== listing.amount) {
+      result = { skipped: true, message: "挂单已不存在或数量已变化" };
+    } else {
+      job.statusText = "正在下架市场挂单…";
+      const activeSession = await getSession().catch(() => null);
+      if (activeSession?.steamId !== snapshot.steamId) {
+        stop = "Steam 登录已失效或账号已切换";
+        result = { skipped: true, message: stop };
+      } else {
+        result = await cancelMarketListing(activeSession, snapshot.protocol, listing.listingId);
+        if (result.rateLimited) {
+          job.statusText = "Steam 限流，等待后重试…";
+          await sleep(5000);
+          const retrySession = await getSession().catch(() => null);
+          result = retrySession?.steamId === snapshot.steamId
+            ? await cancelMarketListing(retrySession, snapshot.protocol, listing.listingId)
+            : { fatal: true, message: "Steam 登录已失效或账号已切换" };
+        }
+        if (result.fatal || result.rateLimited) stop = result.message;
+        await sleep(SELL_REQUEST_INTERVAL_MS);
+      }
+    }
+    const field = result.ok ? "succeeded" : result.skipped ? "skipped" : result.uncertain ? "uncertain" : "failed";
+    job[field] += listing.amount;
+    job.completed += listing.amount;
+    job.results.push({ name: listing.name, amount: listing.amount, message: result.message || "已下架", status: field });
+  }
+  job.statusText = "正在更新剩余挂单…";
+  try {
+    if ((await getSession())?.steamId !== snapshot.steamId) throw new Error("Steam 账号已切换");
+    const refreshed = await fetchOwnMarketListings(snapshot.protocol);
+    if ((await getSession())?.steamId !== snapshot.steamId) throw new Error("Steam 账号已切换");
+    job.snapshot = rememberDelistSnapshot(snapshot.steamId, refreshed);
+  } catch (error) {
+    job.refreshError = errorMessage(error);
+  }
+}
+
+function createDelistJob(body) {
+  assertMarketIdle();
+  const snapshot = delistSnapshots.get(String(body.snapshotId || ""));
+  if (!snapshot || snapshot.expiresAt <= Date.now()) throw new Error("挂单列表已过期，请刷新后重试");
+  const selected = planDelist(snapshot.listings, body);
+  const total = selected.reduce((sum, listing) => sum + listing.amount, 0);
+  const job = {
+    id: crypto.randomUUID(), type: "delist", state: "queued", statusText: "等待核对挂单…",
+    total, completed: 0, succeeded: 0, failed: 0, uncertain: 0, skipped: 0, results: []
+  };
+  jobs.set(job.id, job);
+  previews.clear();
+  delistSnapshots.clear();
+  setImmediate(async () => {
+    try {
+      await runDelistJob(job, snapshot, selected);
+    } catch (error) {
+      job.fatalError = errorMessage(error);
+      job.skipped += job.total - job.completed;
+      job.completed = job.total;
+    } finally {
+      job.state = "finished";
+      job.statusText = job.fatalError ? "下架任务已停止" : "下架任务结束";
+    }
+  });
+  return job;
+}
+
 function inventoryContextKey(appId, contextId) {
   return `${String(appId)}|${String(contextId)}`;
 }
 
-async function fetchCurrentInventoryAssetKeys(steamId, items) {
+async function fetchCurrentInventoryAmounts(steamId, items) {
   const groupsByContext = new Map();
   for (const item of items) {
     const contextKey = inventoryContextKey(item.appId, item.contextId);
@@ -276,7 +485,7 @@ async function fetchCurrentInventoryAssetKeys(steamId, items) {
   }
 
   const groups = [...groupsByContext.values()];
-  const keys = new Set();
+  const amounts = new Map();
   const verifiedContexts = new Set();
   const errors = [];
   const deadline = Date.now() + SELL_VERIFY_INVENTORY_TIMEOUT_MS;
@@ -313,14 +522,15 @@ async function fetchCurrentInventoryAssetKeys(steamId, items) {
           for (const asset of payload.assets || []) {
             const assetId = String(asset.assetid || asset.id || "");
             if (group.targetAssetIds.has(assetId)) {
-              keys.add(
-                marketAssetKey(group.appId, group.contextId, assetId)
-              );
+              const amount = Number(asset.amount || 1);
+              if (Number.isSafeInteger(amount) && amount > 0) {
+                amounts.set(marketAssetKey(group.appId, group.contextId, assetId), amount);
+              }
             }
           }
           if (
             [...group.targetAssetIds].every((assetId) => (
-              keys.has(marketAssetKey(group.appId, group.contextId, assetId))
+              amounts.has(marketAssetKey(group.appId, group.contextId, assetId))
             ))
             || !(
               payload.more_items === true
@@ -351,7 +561,7 @@ async function fetchCurrentInventoryAssetKeys(steamId, items) {
       () => verifyContext()
     )
   );
-  return { keys, verifiedContexts, errors };
+  return { amounts, verifiedContexts, errors };
 }
 
 async function getWalletInfo(force = false) {
@@ -359,23 +569,90 @@ async function getWalletInfo(force = false) {
     return walletCache.value;
   }
   if (!force && walletFetchPromise) return walletFetchPromise;
-  walletFetchPromise = (async () => {
+  const request = (async () => {
     const html = await getText("https://steamcommunity.com/market/?l=schinese");
     const wallet = parseEmbeddedJson(html, "g_rgWalletInfo");
     if (!wallet || !wallet.wallet_currency) {
       throw new Error("无法读取 Steam 钱包币种；请确认账号能够使用社区市场");
     }
-    walletCache = { time: Date.now(), value: wallet };
     return wallet;
   })();
+  walletFetchPromise = request;
   try {
-    return await walletFetchPromise;
+    const wallet = await request;
+    if (walletFetchPromise === request) walletCache = { time: Date.now(), value: wallet };
+    return wallet;
   } finally {
-    walletFetchPromise = null;
+    if (walletFetchPromise === request) walletFetchPromise = null;
   }
 }
 
+async function isSteamRunning() {
+  if (process.platform !== "win32") return null;
+  try {
+    const powershell = path.win32.join(
+      process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    );
+    const { stdout } = await execFileAsync(powershell, [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "[bool](Get-Process -Name steam -ErrorAction SilentlyContinue)"
+    ], {
+      windowsHide: true, timeout: 2500
+    });
+    return { True: true, False: false }[stdout.trim()] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+let statusProbe;
+let lastSteamAccount = null;
+async function checkSteamLogin() {
+  const login = await steamClient.checkLogin();
+  const account = login.session?.steamId ?? null;
+  if (account !== lastSteamAccount) {
+    lastSteamAccount = account;
+    walletCache = null;
+    walletFetchPromise = null;
+    previews.clear();
+    delistSnapshots.clear();
+  }
+  return login;
+}
+
+function steamClientStatus() {
+  statusProbe ??= (async () => {
+    let login;
+    try {
+      login = await checkSteamLogin();
+    } catch (error) {
+      const running = await isSteamRunning();
+      const unavailable = {
+        true: ["client_unavailable", "已检测到 Steam 正在运行，但本地连接暂不可用。若一直未连接，请检查 Steam 是否启用了本机调试接口（默认 8080）。"],
+        false: ["steam_stopped", "请启动桌面 Steam 并登录，工具会自动重新检测。"],
+        null: ["client_unavailable", "暂时无法连接 Steam 本地接口，请确认客户端正在运行。"]
+      };
+      const [state, hint] = unavailable[running];
+      return { mode: "steam_client", state, loggedIn: false, hint: typeof WebSocket === "undefined" ? errorMessage(error) : hint };
+    }
+    if (!login.session) {
+      const hint = login.state === "awaiting_community"
+        ? "Steam 已登录。若社区会话还未就绪，请在 Steam 客户端打开「社区 → 市场」，工具会自动重新检测。"
+        : "已检测到 Steam，请在客户端完成登录，工具会自动重新检测。";
+      return { mode: "steam_client", state: login.state, loggedIn: false, hint };
+    }
+    // Keep the status probe local: only an actual user action loads a Steam page or wallet.
+    return {
+      mode: "steam_client", state: "connected", loggedIn: true,
+      currency: walletCache ? currencyMetadata(walletCache.value) : null,
+      account: crypto.createHmac("sha256", APP_TOKEN).update(login.session.steamId).digest("hex")
+    };
+  })().finally(() => { statusProbe = null; });
+  return statusProbe;
+}
+
 async function statusPayload() {
+  if (STEAM_CLIENT_MODE) return steamClientStatus();
   let session;
   try {
     session = await getSession();
@@ -582,6 +859,7 @@ async function scanMatches(steamId, query, mode, options = {}) {
               appName: context.appName,
               contextId: String(asset.contextid || context.contextId),
               assetId: String(asset.assetid),
+              inventoryAmount: Math.max(1, Number(asset.amount || 1)),
               amount: Math.max(1, Number(asset.amount || 1)),
               name: description.name || description.market_name || description.market_hash_name,
               marketHashName: description.market_hash_name || description.market_name || description.name,
@@ -1023,19 +1301,32 @@ async function createPreview(body) {
     kept.push({ ...item, amount });
     unitsKept += amount;
   }
+  const createdAt = Date.now();
+  for (const [previewId, preview] of previews) {
+    if (createdAt - preview.createdAt >= PREVIEW_TTL_MS) previews.delete(previewId);
+  }
+  const expiresAt = createdAt + (MARKET_QUOTE_TTL_MS[marketPriceMode] || PREVIEW_TTL_MS);
+  const groups = groupMatches(kept);
+  const groupOrder = new Map(groups.map((group, index) => (
+    [marketListingKey(group.appId, group.marketHashName), index]
+  )));
+  kept.sort((left, right) => (
+    groupOrder.get(marketListingKey(left.appId, left.marketHashName))
+    - groupOrder.get(marketListingKey(right.appId, right.marketHashName))
+  ));
   const id = crypto.randomUUID();
   const confirmToken = crypto.randomBytes(18).toString("base64url");
   previews.set(id, {
     id,
     confirmToken,
-    createdAt: Date.now(),
+    createdAt,
+    expiresAt,
     steamId: session.steamId,
     query,
     mode,
     category,
     categoryName: categoryNames[category],
     marketPriceMode,
-    marketPriceTime: marketPriceMode ? Date.now() : null,
     wallet: wallet || walletCache?.value || null,
     items: kept
   });
@@ -1071,11 +1362,14 @@ async function createPreview(body) {
     weaponCasesOnly: category === "weapon_case",
     keysOnly: category === "key",
     marketPriceMode,
+    expiresAt,
+    serverTime: Date.now(),
+    currency,
     totalFound,
     usableCount: unitsKept,
     truncated: totalFound > candidateUnits || usableBeforeLimit > unitsKept,
     demandLimited: marketPriceMode === "highest_buy" && candidateUnits > usableBeforeLimit,
-    groups: groupMatches(kept),
+    groups,
     marketBuyerPriceFormatted,
     marketSellerPriceFormatted,
     lowestBuyerPriceFormatted: marketPriceMode === "lowest"
@@ -1097,22 +1391,20 @@ async function createPreview(body) {
   };
 }
 
-function lotsFromPreview(preview, quantity) {
-  const available = preview.items.reduce((sum, item) => sum + item.amount, 0);
-  const wanted = quantity === "all"
-    ? available
-    : Math.min(available, Math.max(1, Math.trunc(Number(quantity))));
-  const lots = [];
-  let selected = 0;
-  for (const item of preview.items) {
-    const amount = Math.min(item.amount, wanted - selected);
-    if (amount > 0) {
-      lots.push({ ...item, amount });
-      selected += amount;
-    }
-    if (selected >= wanted) break;
+function priceModeForPreview(preview, requestedMode) {
+  const mode = requestedMode || "buyer";
+  const isAutomatic = mode === "market_lowest" || mode === "market_highest_buy";
+  const expectedMode = isAutomatic ? mode.slice("market_".length) : null;
+  if (preview.marketPriceMode !== expectedMode) {
+    throw new Error("价格模式与扫描结果不一致，请重新扫描物品价格");
   }
-  return lots;
+  return mode;
+}
+
+function priceSelection(preview, body, mode, wallet) {
+  const currency = currencyMetadata(wallet);
+  const inputMinor = preview.marketPriceMode ? null : parseDisplayPrice(body.price, currency);
+  return { ...prepareSale(preview.items, body.quantity, mode, inputMinor, wallet), currency };
 }
 
 function listingFailure(status, message, transportError = false) {
@@ -1124,8 +1416,7 @@ function listingFailure(status, message, transportError = false) {
   };
 }
 
-async function postListingAttempt(session, item, sellerPrice, beforeAttempt) {
-  await beforeAttempt();
+async function postListingAttempt(session, item, sellerPrice) {
   try {
     if (STEAM_CLIENT_MODE) {
       const result = await steamClientFetch(
@@ -1147,7 +1438,11 @@ async function postListingAttempt(session, item, sellerPrice, beforeAttempt) {
       try {
         data = JSON.parse(result.text);
       } catch {
+        if (result.ok) return listingFailure(result.status, "Steam 返回了无法解析的出售结果", true);
         data = { success: false, message: result.text.slice(0, 200) };
+      }
+      if (!data || typeof data !== "object") {
+        return listingFailure(result.status, "Steam 返回了无效出售结果", result.ok);
       }
       if (result.ok && (data.success === true || Number(data.success) === 1)) {
         return {
@@ -1184,9 +1479,13 @@ async function postListingAttempt(session, item, sellerPrice, beforeAttempt) {
       }
     );
     const data = await response.json().catch(async () => ({
+      invalid: true,
       success: false,
       message: (await response.text().catch(() => "")).slice(0, 200)
     }));
+    if (!data || typeof data !== "object" || (response.ok() && data.invalid)) {
+      return listingFailure(response.status(), "Steam 返回了无效出售结果", response.ok());
+    }
     if (response.ok() && (data.success === true || Number(data.success) === 1)) {
       return {
         ok: true,
@@ -1235,18 +1534,7 @@ async function runSellJob(job, preview, lots) {
     );
   }
 
-  const maximumPriceAge = job.immediateMatchMode
-    ? 30_000
-    : job.pricingMode === "market_lowest"
-      ? 60_000
-      : null;
-  if (
-    maximumPriceAge
-    && (
-      !preview.marketPriceTime
-      || Date.now() - preview.marketPriceTime > maximumPriceAge
-    )
-  ) {
+  if (preview.marketPriceMode && Date.now() >= preview.expiresAt) {
     throw new Error(
       job.immediateMatchMode
         ? "挂单校验完成时最高求购价已超过 30 秒，请重新扫描物品价格"
@@ -1271,6 +1559,7 @@ async function runSellJob(job, preview, lots) {
   job.updatedAt = Date.now();
   const records = lots.map((item) => ({
     item,
+    minimumSellerPrice: item.sellerPrice,
     attempts: 0,
     finalized: false,
     lastResult: null
@@ -1287,15 +1576,15 @@ async function runSellJob(job, preview, lots) {
     if (waitMs > 0) await sleep(waitMs);
   }
 
-  function appendResult(record, ok, message) {
+  function appendResult(record, ok, message, extra = {}) {
     job.results.push({
       name: record.item.name,
       amount: record.item.amount,
       assetId: record.item.assetId,
       ok,
-      message
+      message,
+      ...extra
     });
-    if (job.results.length > 100) job.results.shift();
   }
 
   function finishSuccess(record, result, verified = false) {
@@ -1317,7 +1606,8 @@ async function runSellJob(job, preview, lots) {
         result.needsConfirmation
           ? "等待手机或邮箱确认"
           : `已上架${retryText}`
-      )
+      ),
+      { needsConfirmation: Boolean(result.needsConfirmation) }
     );
     job.updatedAt = Date.now();
   }
@@ -1331,8 +1621,26 @@ async function runSellJob(job, preview, lots) {
     job.updatedAt = Date.now();
   }
 
+  function finishUncertain(record, message) {
+    if (record.finalized) return;
+    record.finalized = true;
+    job.uncertain += record.item.amount;
+    job.completed += record.item.amount;
+    appendResult(record, false, message, { uncertain: true });
+    job.updatedAt = Date.now();
+  }
+
   async function attemptRecord(record) {
-    const currentSession = await getSession();
+    await waitForRequestSlot();
+    if (job.fatalError) return false;
+    let currentSession;
+    try {
+      currentSession = await getSession();
+    } catch (error) {
+      job.fatalError = errorMessage(error);
+      return false;
+    }
+    if (job.fatalError) return false;
     if (!currentSession || currentSession.steamId !== preview.steamId) {
       const message = "Steam 登录已失效或账号已切换，任务已停止";
       job.fatalError = message;
@@ -1344,8 +1652,7 @@ async function runSellJob(job, preview, lots) {
     const result = await postListingAttempt(
       currentSession,
       record.item,
-      record.item.sellerPrice,
-      waitForRequestSlot
+      record.item.sellerPrice
     );
     record.lastResult = result;
     if (result.ok) {
@@ -1415,7 +1722,7 @@ async function runSellJob(job, preview, lots) {
     await sleep(SELL_VERIFY_SETTLE_MS);
     const [listingResult, inventoryResult] = await Promise.allSettled([
       fetchActiveMarketListingAssetKeys(),
-      fetchCurrentInventoryAssetKeys(
+      fetchCurrentInventoryAmounts(
         preview.steamId,
         uncertain.map((record) => record.item)
       )
@@ -1423,9 +1730,7 @@ async function runSellJob(job, preview, lots) {
     const activeKeys = listingResult.status === "fulfilled"
       ? listingResult.value
       : null;
-    const inventory = inventoryResult.status === "fulfilled"
-      ? inventoryResult.value
-      : { keys: new Set(), verifiedContexts: new Set(), errors: [] };
+    const inventory = inventoryResult.status === "fulfilled" ? inventoryResult.value : null;
     const readyToRetry = retryQueue.filter(
       (record) => !record.lastResult?.requiresVerification
     );
@@ -1434,27 +1739,22 @@ async function runSellJob(job, preview, lots) {
       const item = record.item;
       const assetKey = marketAssetKey(item.appId, item.contextId, item.assetId);
       const contextKey = inventoryContextKey(item.appId, item.contextId);
-      if (activeKeys?.has(assetKey)) {
+      if (activeKeys?.has(assetKey) && item.inventoryAmount === 1) {
         finishSuccess(
           record,
           { message: "已在市场挂单（核验确认，未重复提交）" },
           true
         );
-      } else if (inventory.verifiedContexts.has(contextKey)) {
-        if (inventory.keys.has(assetKey)) {
-          readyToRetry.push(record);
-        } else {
-          finishSuccess(
-            record,
-            { message: "物品已离开库存（核验确认，未重复提交）" },
-            true
-          );
-        }
+      } else if (
+        activeKeys && !activeKeys.has(assetKey)
+        && inventory?.verifiedContexts.has(contextKey)
+        && inventory.amounts.get(assetKey) === item.inventoryAmount
+      ) {
+        readyToRetry.push(record);
       } else {
-        finishFailure(
+        finishUncertain(
           record,
-          `上次请求结果无法确认，为避免重复上架未自动重试：`
-          + `${record.lastResult?.message || "未知错误"}`
+          "结果待核实，请查看 Steam 市场历史或待确认记录"
         );
       }
     }
@@ -1518,8 +1818,8 @@ async function runSellJob(job, preview, lots) {
                 wallet,
                 record.item.publisherFee
               );
-              if (quote.sellerReceives <= 0) {
-                finishFailure(record, "刷新后的最高求购价不足以支付市场手续费");
+              if (quote.sellerReceives < record.minimumSellerPrice) {
+                finishFailure(record, "最高求购价已下跌，请重新扫描并确认报价");
                 continue;
               }
               record.item.buyerPrice = quote.buyerPays;
@@ -1541,8 +1841,8 @@ async function runSellJob(job, preview, lots) {
                 wallet,
                 record.item.publisherFee
               );
-              if (quote.sellerReceives <= 0) {
-                finishFailure(record, "刷新后的市场最低价不足以支付市场手续费");
+              if (quote.sellerReceives < record.minimumSellerPrice) {
+                finishFailure(record, "市场底价已下跌，请重新扫描并确认报价");
                 continue;
               }
               record.item.buyerPrice = quote.buyerPays;
@@ -1619,7 +1919,11 @@ async function runSellJob(job, preview, lots) {
 
   if (job.fatalError) {
     for (const record of records) {
-      finishFailure(record, job.fatalError);
+      if (record.lastResult?.requiresVerification) {
+        finishUncertain(record, "任务停止前的请求结果待核实，请查看 Steam 市场记录");
+      } else {
+        finishFailure(record, job.fatalError);
+      }
     }
   } else {
     for (const record of records) {
@@ -1640,11 +1944,11 @@ async function runSellJob(job, preview, lots) {
   }
   job.state = "finished";
   job.phase = "finished";
-  job.statusText = job.failed > 0 ? "任务完成，部分物品上架失败" : "任务完成";
+  job.statusText = job.failed || job.uncertain ? "任务结束，请查看结果" : "任务完成";
   job.updatedAt = Date.now();
 }
 
-async function createSellJob(body) {
+function assertMarketIdle() {
   const activeJob = [...jobs.values()].find(
     (job) => (
       job.state === "queued"
@@ -1652,66 +1956,27 @@ async function createSellJob(body) {
       || job.state === "running"
     )
   );
-  if (activeJob) throw new Error("已有上架任务正在运行，请等待它完成");
+  if (activeJob) throw new Error("已有市场任务正在运行，请等待它完成");
+}
+
+async function createSellJob(body) {
+  assertMarketIdle();
   const preview = previews.get(String(body.previewId || ""));
-  if (!preview || Date.now() - preview.createdAt > PREVIEW_TTL_MS) {
+  if (!preview || Date.now() - preview.createdAt >= PREVIEW_TTL_MS) {
     throw new Error("预览已过期，请重新扫描后再出售");
   }
   if (body.confirmToken !== preview.confirmToken) {
     throw new Error("出售确认无效，请重新扫描");
   }
-  const marketLowestMode = body.priceMode === "market_lowest";
-  const marketHighestBuyMode = body.priceMode === "market_highest_buy";
-  const automaticMarketMode = marketLowestMode || marketHighestBuyMode;
-  if (automaticMarketMode) {
-    if (!preview.items.length) {
-      throw new Error("没有取得可用的市场价格，请重新扫描物品");
-    }
-    const expectedMarketPriceMode = marketHighestBuyMode ? "highest_buy" : "lowest";
-    if (preview.marketPriceMode !== expectedMarketPriceMode) {
-      throw new Error("价格模式与扫描结果不一致，请重新扫描物品价格");
-    }
-    const maximumPriceAge = marketHighestBuyMode ? 30_000 : 60_000;
-    if (
-      !preview.marketPriceTime
-      || Date.now() - preview.marketPriceTime > maximumPriceAge
-    ) {
-      throw new Error(
-        marketHighestBuyMode
-          ? "最高求购价已超过 30 秒，请重新扫描物品价格"
-          : "市场最低价已超过 60 秒，请重新扫描物品价格"
-      );
-    }
+  const mode = priceModeForPreview(preview, body.priceMode);
+  if (Date.now() >= preview.expiresAt) {
+    throw new Error("报价已过期，请重新扫描后再出售");
   }
   const wallet = preview.wallet || walletCache?.value;
   if (!wallet) {
     throw new Error("钱包信息已失效，请重新扫描后再出售");
   }
-  const currency = currencyMetadata(wallet);
-  const inputMinor = automaticMarketMode
-    ? null
-    : parseDisplayPrice(body.price, currency);
-  const lots = lotsFromPreview(preview, body.quantity || "all");
-  if (!lots.length) throw new Error("没有可出售的匹配物品");
-  for (const lot of lots) {
-    const fees = marketHighestBuyMode
-      ? {
-        buyerPays: lot.highestBuyOrderBuyerPrice,
-        sellerReceives: lot.highestBuyOrderSellerPrice
-      }
-      : marketLowestMode
-      ? {
-        buyerPays: lot.lowestBuyerPrice,
-        sellerReceives: lot.lowestSellerPrice
-      }
-      : body.priceMode === "receive"
-        ? buyerPriceForDesiredReceive(inputMinor, wallet, lot.publisherFee)
-        : calculateFees(inputMinor, wallet, lot.publisherFee);
-    if (fees.sellerReceives <= 0) throw new Error("扣除手续费后实收金额必须大于 0");
-    lot.sellerPrice = fees.sellerReceives;
-    lot.buyerPrice = fees.buyerPays;
-  }
-  const total = lots.reduce((sum, item) => sum + item.amount, 0);
+  const { lots, quantity: total, currency } = priceSelection(preview, body, mode, wallet);
   const buyerPrices = lots.map((item) => item.buyerPrice);
   const sellerPrices = lots.map((item) => item.sellerPrice);
   const jobId = crypto.randomUUID();
@@ -1727,6 +1992,7 @@ async function createSellJob(body) {
     completed: 0,
     succeeded: 0,
     failed: 0,
+    uncertain: 0,
     needsConfirmation: 0,
     transientRetries: 0,
     transientFailures: 0,
@@ -1734,18 +2000,15 @@ async function createSellJob(body) {
     retryRound: 0,
     verifiedSucceeded: 0,
     marketPricesRefreshed: 0,
-    pricingMode: marketHighestBuyMode
-      ? "market_highest_buy"
-      : marketLowestMode
-        ? "market_lowest"
-        : body.priceMode,
-    immediateMatchMode: marketHighestBuyMode,
+    pricingMode: mode,
+    immediateMatchMode: mode === "market_highest_buy",
     buyerPaysFormatted: formatRange(buyerPrices, currency),
     sellerReceivesFormatted: formatRange(sellerPrices, currency),
     results: []
   };
   jobs.set(jobId, job);
   previews.delete(preview.id);
+  delistSnapshots.clear();
   setImmediate(() => runSellJob(job, preview, lots).catch((error) => {
     const failedDuringPreflight = !job.listingStarted;
     if (!failedDuringPreflight) {
@@ -1775,7 +2038,10 @@ async function handleApi(request, response, url) {
   if (request.method === "GET" && url.pathname.startsWith("/api/jobs/")) {
     const id = url.pathname.slice("/api/jobs/".length);
     const job = jobs.get(id);
-    if (!job) throw new Error("任务不存在或程序已重启");
+    if (!job) {
+      jsonResponse(response, 404, { error: "任务不存在或程序已重启" });
+      return;
+    }
     jsonResponse(response, 200, job);
     return;
   }
@@ -1793,10 +2059,12 @@ async function handleApi(request, response, url) {
     return;
   }
   if (request.method === "POST" && url.pathname === "/api/logout") {
+    assertMarketIdle();
     if (STEAM_CLIENT_MODE) throw new Error("不能从本工具退出 Steam 客户端账号");
     await browserContext.clearCookies();
     walletCache = null;
     previews.clear();
+    delistSnapshots.clear();
     jsonResponse(response, 200, { ok: true });
     return;
   }
@@ -1813,27 +2081,46 @@ async function handleApi(request, response, url) {
     jsonResponse(response, 200, await createPreview(await readJsonBody(request)));
     return;
   }
+  if (request.method === "POST" && url.pathname === "/api/market/listings") {
+    assertMarketIdle();
+    jsonResponse(response, 200, await loadDelistSnapshot());
+    return;
+  }
+  if (request.method === "POST" && url.pathname === "/api/delist") {
+    jsonResponse(response, 202, createDelistJob(await readJsonBody(request)));
+    return;
+  }
   if (request.method === "POST" && url.pathname === "/api/quote") {
     const body = await readJsonBody(request);
+    const preview = previews.get(String(body.previewId || ""));
+    if (body.previewId) {
+      if (!preview || Date.now() >= preview.expiresAt) {
+        throw new Error("报价已过期，请重新扫描");
+      }
+      const wallet = preview.wallet || await getWalletInfo();
+      const mode = priceModeForPreview(preview, body.priceMode);
+      const { lots, quantity, buyerTotal, sellerTotal, currency } = priceSelection(preview, body, mode, wallet);
+      jsonResponse(response, 200, {
+        quantity,
+        currency,
+        buyerPays: formatRange(lots.map((lot) => lot.buyerPrice), currency),
+        sellerReceives: formatRange(lots.map((lot) => lot.sellerPrice), currency),
+        fees: formatRange(lots.map((lot) => lot.buyerPrice - lot.sellerPrice), currency),
+        buyerTotal: formatMinor(buyerTotal, currency),
+        sellerTotal: formatMinor(sellerTotal, currency)
+      });
+      return;
+    }
     const wallet = await getWalletInfo();
     const currency = currencyMetadata(wallet);
     const input = parseDisplayPrice(body.price, currency);
-    const preview = previews.get(String(body.previewId || ""));
-    const publisherFees = preview?.items?.length
-      ? [...new Set(preview.items.map((item) => item.publisherFee))]
-      : [null];
-    const quotes = publisherFees.map((publisherFee) => (
-      body.priceMode === "receive"
-        ? buyerPriceForDesiredReceive(input, wallet, publisherFee)
-        : calculateFees(input, wallet, publisherFee)
-    ));
+    const quote = body.priceMode === "receive"
+      ? buyerPriceForDesiredReceive(input, wallet)
+      : calculateFees(input, wallet);
     jsonResponse(response, 200, {
-      buyerPays: formatRange(quotes.map((quote) => quote.buyerPays), currency),
-      sellerReceives: formatRange(quotes.map((quote) => quote.sellerReceives), currency),
-      fees: formatRange(
-        quotes.map((quote) => quote.buyerPays - quote.sellerReceives),
-        currency
-      )
+      buyerPays: formatMinor(quote.buyerPays, currency),
+      sellerReceives: formatMinor(quote.sellerReceives, currency),
+      fees: formatMinor(quote.buyerPays - quote.sellerReceives, currency)
     });
     return;
   }
@@ -1877,57 +2164,29 @@ function findBrowserExecutable() {
   return candidates.find((candidate) => fs.existsSync(candidate));
 }
 
-async function connectToSteamClient() {
-  if (remoteBrowser?.isConnected() && browserContext) return browserContext;
-  try {
-    remoteBrowser = await chromium.connectOverCDP(
-      `http://127.0.0.1:${STEAM_CDP_PORT}`,
-      { timeout: 5000 }
-    );
-  } catch {
-    throw new Error("无法连接 Steam 客户端；请确认 Steam 正在运行并保持登录");
-  }
-  browserContext = remoteBrowser.contexts()[0];
-  if (!browserContext) {
-    remoteBrowser = null;
-    throw new Error("Steam 客户端没有可用的网页会话");
-  }
-  remoteBrowser.on("disconnected", () => {
-    remoteBrowser = null;
-    browserContext = null;
-  });
-  return browserContext;
-}
-
-async function getSteamClientPage() {
-  await connectToSteamClient();
-  const page = browserContext.pages().find(
-    (candidate) => !candidate.isClosed()
-      && /^https:\/\/steamcommunity\.com(?:\/|$)/i.test(candidate.url())
-  );
-  if (!page) {
-    throw new Error("请先在 Steam 客户端中打开“社区市场”或“库存”页面");
-  }
-  return page;
-}
-
 async function steamClientFetch(url, options = {}) {
   const page = await getSteamClientPage();
   try {
-    return await page.evaluate(async ({ requestUrl, method, form, timeoutMs }) => {
+    return await page.evaluate(async ({ requestUrl, method, headers, form, data, redirect, timeoutMs }) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       const requestOptions = {
         method,
         credentials: "include",
         cache: "no-store",
+        headers,
+        redirect,
         signal: controller.signal
       };
       if (form) {
         requestOptions.headers = {
+          ...headers,
           "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
         };
         requestOptions.body = new URLSearchParams(form).toString();
+      }
+      if (data) {
+        requestOptions.body = JSON.stringify(data);
       }
       try {
         const response = await fetch(requestUrl, requestOptions);
@@ -1947,12 +2206,15 @@ async function steamClientFetch(url, options = {}) {
     }, {
       requestUrl: url,
       method: options.method || "GET",
+      headers: options.headers || {},
       form: options.form || null,
+      data: options.data || null,
+      redirect: options.redirect || "follow",
       timeoutMs: Number(options.timeoutMs || 15_000)
     });
   } catch (error) {
     if (/closed|destroyed|Target/i.test(errorMessage(error))) {
-      throw new Error("Steam 社区页面已关闭，请重新打开市场或库存页面");
+      throw new Error("Steam 社区页面发生切换，请重试");
     }
     throw error;
   }
@@ -2007,9 +2269,6 @@ async function start() {
   });
 
   if (STEAM_CLIENT_MODE) {
-    await connectToSteamClient().catch((error) => {
-      console.warn(errorMessage(error));
-    });
     console.log(`Steam 客户端直连后台已启动：http://${HOST}:${PORT}`);
     return;
   }

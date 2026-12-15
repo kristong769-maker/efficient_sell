@@ -342,6 +342,63 @@ function buyerPriceForDesiredReceive(desiredReceive, walletInfo, publisherFeePer
   return quoteFromSellerReceive(desired, walletInfo, publisherFeePercent);
 }
 
+function prepareSale(items, quantity, mode, inputMinor, wallet) {
+  const available = items.reduce((sum, item) => sum + item.amount, 0);
+  if (!available) throw new Error("没有可出售的匹配物品");
+  const wanted = quantity === "all" || quantity === undefined
+    ? available
+    : typeof quantity === "string" && /^\d+$/.test(quantity)
+      ? Number(quantity)
+      : quantity;
+  if (!Number.isSafeInteger(wanted) || wanted < 1 || wanted > available) {
+    throw new Error(`出售数量必须在 1 到 ${available} 之间`);
+  }
+
+  const lots = [];
+  let buyerTotal = 0;
+  let sellerTotal = 0;
+  let remaining = wanted;
+  for (const item of items) {
+    let prices;
+    switch (mode) {
+      case "market_highest_buy":
+        prices = {
+          buyerPays: item.highestBuyOrderBuyerPrice,
+          sellerReceives: item.highestBuyOrderSellerPrice
+        };
+        break;
+      case "market_lowest":
+        prices = { buyerPays: item.lowestBuyerPrice, sellerReceives: item.lowestSellerPrice };
+        break;
+      case "receive":
+        prices = buyerPriceForDesiredReceive(inputMinor, wallet, item.publisherFee);
+        break;
+      case "buyer":
+        prices = calculateFees(inputMinor, wallet, item.publisherFee);
+        break;
+      default:
+        throw new Error("出售价格模式无效");
+    }
+    const { buyerPays, sellerReceives } = prices;
+    if (
+      !Number.isSafeInteger(buyerPays) || !Number.isSafeInteger(sellerReceives)
+      || sellerReceives <= 0
+    ) {
+      throw new Error("扣除手续费后实收金额必须大于 0");
+    }
+    const amount = Math.min(remaining, item.amount);
+    lots.push({ ...item, amount, buyerPrice: buyerPays, sellerPrice: sellerReceives });
+    buyerTotal += amount * buyerPays;
+    sellerTotal += amount * sellerReceives;
+    if (!Number.isSafeInteger(buyerTotal) || !Number.isSafeInteger(sellerTotal)) {
+      throw new Error("总金额超出支持范围");
+    }
+    remaining -= amount;
+    if (!remaining) break;
+  }
+  return { lots, quantity: wanted, buyerTotal, sellerTotal };
+}
+
 function formatMinor(minor, currency) {
   return new Intl.NumberFormat("zh-CN", {
     style: "currency",
@@ -379,6 +436,7 @@ module.exports = {
   parseDisplayPrice,
   parseEmbeddedJson,
   parseFormattedMarketPrice,
+  prepareSale,
   quoteFromSellerReceive,
   sleep
 };

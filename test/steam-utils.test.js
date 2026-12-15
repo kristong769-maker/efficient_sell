@@ -22,7 +22,8 @@ const {
   normalizeMarketPriceMode,
   parseDisplayPrice,
   parseEmbeddedJson,
-  parseFormattedMarketPrice
+  parseFormattedMarketPrice,
+  prepareSale
 } = require("../src/steam-utils");
 
 const wallet = {
@@ -33,6 +34,29 @@ const wallet = {
   wallet_fee_base: 0,
   wallet_publisher_fee_percent_default: "0.10"
 };
+
+test("按实际提交顺序计算部分库存的市场价格合计", () => {
+  const items = [
+    { assetId: "1", amount: 2, highestBuyOrderBuyerPrice: 115, highestBuyOrderSellerPrice: 100 },
+    { assetId: "2", amount: 4, highestBuyOrderBuyerPrice: 230, highestBuyOrderSellerPrice: 200 }
+  ];
+  const selection = prepareSale(items, 3, "market_highest_buy", null, wallet);
+  assert.deepEqual(selection.lots.map(({ assetId, amount }) => [assetId, amount]), [["1", 2], ["2", 1]]);
+  assert.equal(selection.quantity, 3);
+  assert.equal(selection.buyerTotal, 460);
+  assert.equal(selection.sellerTotal, 400);
+  assert.equal(items[1].amount, 4);
+});
+
+test("自定义报价按物品手续费计算并拒绝无效数量", () => {
+  const items = [{ amount: 1, publisherFee: 0 }, { amount: 2, publisherFee: 0.1 }];
+  const selection = prepareSale(items, "all", "receive", 100, wallet);
+  assert.equal(selection.sellerTotal, 300);
+  assert.equal(selection.buyerTotal, 335);
+  for (const quantity of [0, 4, 1.5, null, ""]) {
+    assert.throws(() => prepareSale(items, quantity, "receive", 100, wallet), /出售数量/);
+  }
+});
 
 test("名称精确匹配忽略大小写和全半角", () => {
   assert.equal(itemMatches({ name: "Ｆｅｖｅｒ Case" }, "fever case", "exact"), true);
